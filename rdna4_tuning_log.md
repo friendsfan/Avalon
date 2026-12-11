@@ -119,3 +119,27 @@ Befehl: `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 /home/dirk/Avalon/build/bin/llama
 | 2b (H2b) | RDNA-4 FP16-WMMA `dense-f16.cu` **BF16-only** (`!GGML_CUDA_CC_IS_RDNA4(cc)` für `Q8_0`) | `ggml/src/ggml-cuda/dense-f16.cu` | OK | `MUL_MAT(q8_0\|bf16)` 338/338 OK (default + `MIN_TOKENS=16`), Server-Text kohärent | `1849.85` Med. / `1978.47` Peak (Server MTP) / `1987.67–2076.85` (`pp4096`) / `1974.63` (`pp2048` full-boost; `rocprofv3` `k_dense_f16` 34,4 ms/Pass) | `92.59` (MTP long) / `89.32` (short) / `51.85` (`tg128@d4096`) | **Keep** (`pp4096` Gesamt-Kernelzeit **-11,0 %** vs. H1 / **-22,9 %** vs. Baseline; `BF16` 4,3x schneller, `scr=0`) |
 | 3a (H3a) | `MMVQ_PARAMETERS_RDNA4`: `small_k` (`rows_per_block = nwarps` für kurze `K`) | `ggml/src/ggml-cuda/mmvq.cu` | OK | `MUL_MAT(q8_0)` 120/120 OK, Server-Text kohärent | `1974.84` (Server MTP) / `1979.38` (`pp4096`) | `93.72` (MTP long) / `91.62` (short, **+2,6 %** vs. H2b) / `50.12` (`tg128@d0`) / `52.61` (`tg128@d4096`) | **Keep** (`small_k`-Kernel `58,56 -> 34,78 ms` [**-40,6 %**], `Q8_0`-MMVQ gesamt `919,15 -> 893,09 ms` [**-2,84 %**]) |
 | 3b (H3b) | `MMVQ_PARAMETERS_RDNA4`: `nwarps = 4` für `Q8_0 && ncols_dst <= 4` (MTP-Verifikation) | `ggml/src/ggml-cuda/mmvq.cu` | OK | `MUL_MAT(q8_0)` 120/120 OK, Server-Text kohärent | `1978.74` (Server MTP) / `2082.97` (`pp4096`) | `98.91` (MTP long, **+5,5 %** vs. H3a; Peak `104.16`) / `105.00` (short, **+14,6 %** vs. H3a / **+20,1 %** vs. Baseline) / `53.58` (`tg128@d4096`) | **Keep** (massiver MTP-Decode-Gewinn) |
+| 3c (H3c) | `MMVQ_PARAMETERS_RDNA4`: `nwarps = 2` (statt `8`) für `Q8_0 && ncols_dst == 1` | `ggml/src/ggml-cuda/mmvq.cu` | OK | `MUL_MAT(q8_0)` 120/120 OK, Server-Text kohärent | `1979.50` (Server MTP) | `99.35` (MTP long) / `98.84` (short, **-5,9 %** vs. H3b) / `46.50` (`tg128@d0`) / `43.18` (`tg128@d4096`) | **Revert** (`Q8_0`-MMVQ im Trace `893,09 -> 1076,53 ms` [**+20,5 % langsamer**]; auf `f986fa0` zurückgesetzt) |
+
+---
+
+## 6. Endergebnis: Baseline (`26bffae`) vs. Final (`rdna4-kernel-tuning`)
+
+### Behaltene Commits auf `rdna4-kernel-tuning`
+1. `550a749` — `ggml/src/ggml-cuda/mmq.cuh`: Koaleszierter warp-lokaler LDS-Transpositions-Writeback für `summed=true` in `ggml_cuda_mmq_write_back_mma` (streng gekapselt über `#if defined(__gfx1200__) || defined(__gfx1201__)` / `GGML_CUDA_CC_IS_RDNA4(cc)`).
+2. `fab95ce` — `ggml/src/ggml-cuda/dense-f16.cu`: RDNA-4-FP16-WMMA-Pfad (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`) für dichte `BF16`-Projektionen (streng gekapselt über `__gfx1200__`/`__gfx1201__`; `Q8_0` verbleibt auf schnellerer nativer RDNA-4-INT8-WMMA).
+3. `67962c7` — `ggml/src/ggml-cuda/mmvq.cu`: `small_k` (`rows_per_block = nwarps`) auf `MMVQ_PARAMETERS_RDNA4` für kurze `K`-Matrizen.
+4. `f986fa0` — `ggml/src/ggml-cuda/mmvq.cu`: `nwarps = 4` (statt `1`) für `Q8_0 && ncols_dst <= 4` auf `MMVQ_PARAMETERS_RDNA4` (MTP-Verifikation).
+
+*(Verworfen: H2a `Q8_0` in `dense-f16.cu` zugunsten von BF16-only H2b verfeinert; H3c `Q8_0` `nwarps=2` per `git checkout` verworfen.)*
+
+### Vorher-Nachher-Vergleich (`Qwen4-35B-A3B-IQ4K` + MTP auf RX 9060 XT `gfx1200`)
+
+| Metrik | Baseline (`26bffae`) | Final (`f986fa0`) | Veränderung |
+|---|---:|---:|---:|
+| **`avalon-server-qwen4` Long Prefill (4096 tok, Median)** | `1503.06 t/s` | **`1978.74 t/s`** | **+31,6 %** |
+| **`avalon-server-qwen4` Long Decode (MTP, Median)** | `94.64 t/s` | **`98.91 t/s`** (Peak `104.16`) | **+4,5 %** |
+| **`avalon-server-qwen4` Short Decode (MTP, Median)** | `87.43 t/s` | **`105.00 t/s`** | **+20,1 %** |
+| **`llama-bench` `pp4096`** | `1560.23 ± 2.49 t/s` | **`2082.97 ± 9.91 t/s`** | **+33,5 %** |
+| **`llama-bench` `tg128 @ d4096` (warmer Cache)** | `53.17 ± 2.23 t/s` | **`53.58 ± 2.39 t/s`** | **+0,8 %** (keine Regression) |
+| **`rocprofv3` `pp4096` Gesamt-Kernelzeit (H2b-Stand)** | `5083.63 ms` | `3917.45 ms` | **-22,9 %** |
