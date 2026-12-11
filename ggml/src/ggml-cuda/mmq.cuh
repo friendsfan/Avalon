@@ -524,6 +524,56 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
 
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    if constexpr (summed) {
+        extern __shared__ int data_mul_mat_q[];
+        constexpr int LDS_STRIDE = (ntx % 2 == 0) ? 33 : 17;
+        constexpr int N_STEP     = (ntx % 2 == 0) ? 2  : 1;
+        float * wbuf = (float *)(data_mul_mat_q + 2*J) + threadIdx.y * (16 * LDS_STRIDE);
+        const int lane = threadIdx.x;
+        const int jc   = lane & 15;
+        const int hi   = lane >> 4;
+        const int j_warp_off = (threadIdx.y % ntx) * 16;
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+            const int j_base = j0 + j_warp_off;
+#pragma unroll
+            for (int n = 0; n < ntx; n += N_STEP) {
+                const int j_store = j_base + jc;
+                const float scale_jc = (j_store <= j_max) ? y_scale[j_store] : 0.0f;
+#pragma unroll
+                for (int dn = 0; dn < N_STEP; ++dn) {
+                    const int sum_off = (j0 / 16 + n + dn) * 8;
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        wbuf[jc * LDS_STRIDE + dn * 16 + hi * 8 + l] = scale_jc * sum[sum_off + l];
+                    }
+                }
+                __syncthreads();
+
+                const int i_out = i0 + n * 16 + lane;
+                const bool i_ok = (N_STEP == 2 ? true : (lane < 16)) && (!fallback || i_out <= i_max);
+                const int j_cnt = min(16, max(0, j_max - j_base + 1));
+                for (int k = 0; k < j_cnt; ++k) {
+                    const int row = ids_dst[j_base + k];
+                    if (i_ok) {
+                        const float val = wbuf[k * LDS_STRIDE + lane];
+                        float * p = &dst[(size_t)(row & INT_MAX) * stride + i_out];
+                        if (row < 0) {
+                            *p = val;
+                        } else {
+                            mmq_atomic_add(p, val);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
+#endif // defined(__gfx1200__) || defined(__gfx1201__)
+
     const bool y_scale_used = y_scale != nullptr;
 
 #pragma unroll
@@ -1610,7 +1660,13 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_ids = config.J*sizeof(int)*(summed ? 2 : 1);   // summed: the columns' weights after the ids
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_xy = nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    if (summed && GGML_CUDA_CC_IS_RDNA4(cc)) {
+        const size_t nwarps = config.nthreads / 32;
+        const size_t nbs_wb = nwarps * 16 * 33 * sizeof(float);
+        return nbs_ids + std::max(nbs_xy, nbs_wb);
+    }
+    return nbs_ids + nbs_xy;
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool summed>

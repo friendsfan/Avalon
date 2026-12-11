@@ -1,0 +1,117 @@
+# RDNA 4 (`gfx1200`) Kernel-Tuning-Protokoll — Avalon (`Qwen4-35B-A3B`)
+
+## 1. Umgebung & Phase 0 (Bestandsaufnahme)
+
+- **Host:** `cachyos-desktop` (`192.168.178.5`), CPU AMD Ryzen 7 5800X3D (8C/16T), 64 GB RAM
+- **GPU:** AMD Radeon RX 9060 XT (`gfx1200`, 32 Compute Units, 16.304 MB GDDR6, 128-bit Bus, Mem-Clock Level 5: 1258 MHz, Visible VRAM: 256 MB / ReBAR aus)
+- **Repository:** `/home/dirk/Avalon` (`https://github.com/freriadoc/Avalon`), Basis-Commit `26bffae`, Arbeits-Branch `rdna4-kernel-tuning`
+- **Build-Konfiguration (`/home/dirk/Avalon/build`):**
+  - Generator: `Unix Makefiles`, `CMAKE_BUILD_TYPE=Release`
+  - Compiler: `/opt/rocm/bin/amdclang++` / `/opt/rocm/lib/llvm/bin/clang++` (`AMD clang 24.0.0git`)
+  - Flags: `GGML_HIP=ON`, `AMDGPU_TARGETS=gfx1200`, `GGML_HIP_GRAPHS=ON`, `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;q8_0-q4_0`, `LLAMA_BUILD_TESTS=ON`, `LLAMA_BUILD_TOOLS=ON`
+- **ROCm & Tools:** ROCm `10.2.0` (`HIP 7.16.0`), `rocprofv3` `1.4.2` (`rocprofiler-sdk 10.2-2.1`), `test-backend-ops` und `llama-bench` inkrementell in `/home/dirk/Avalon/build/bin/` gebaut
+- **Zielmodell (`/home/dirk/Avalon-models/Qwen4-35B-A3B-Avalon-GGUF/`):**
+  - Hauptmodell: `Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf` (`qwen4exp`, 40 Layer = 30 GDN + 10 Full-Attention mit QSA-Indexer, Hyper-Connections, 256 Experten / 8 aktiv in `IQ4_K` [45], `IQ5_K` [46], `IQ6_K` [47], dichte Gewichte `Q8_0` [8] & `BF16` [30])
+  - MTP-Draft: `MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf`
+
+---
+
+## 2. Phase 1: Baseline-Messwerte
+
+### 2.1 `avalon-server-qwen4` (MTP `--spec-type draft-mtp --spec-draft-n-max 2`)
+Startflags: `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 -ubd 1024 --spec-draft-vocab /home/dirk/Avalon/data/draft-vocab/latin.bin -ctkd q8_0 -ctvd q8_0 --mmproj ... --no-mmproj-offload` mit `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256`.
+
+- **VRAM geladen:** `16.027 / 16.304 MB` (`FREE_VRAM: 277 MB`), Expert-Pool `5896/5896` Experten (`11424 MiB`), KV-Cache `2834 MiB`, Hit-Rate `90.1 % – 95.4 %`.
+- **Long Prompt (4096 Token Input, 256 Token Output, `temperature=0.0`, `seed=42`, `cache_prompt=false`, 3 Läufe nach Warmup):**
+  - Run 1: Prefill `1423.90 t/s` (`2876.60 ms`) | Decode `95.69 t/s` (`2664.84 ms`, Draft `160/181` = `88.40 %`) | SHA256 `71fde7dc...`
+  - Run 2: Prefill `1504.75 t/s` (`2722.05 ms`) | Decode `94.64 t/s` (`2694.46 ms`, Draft `157/186` = `84.41 %`) | SHA256 `4de22adc...`
+  - Run 3: Prefill `1503.06 t/s` (`2725.11 ms`) | Decode `89.03 t/s` (`2864.12 ms`, Draft `150/194` = `77.32 %`) | SHA256 `0168ae36...`
+  - **Mediane:** **1503.06 t/s Prefill**, **94.64 t/s Decode**
+- **Short Prompt (128 Token Input, 256 Token Output, 3 Läufe):**
+  - Run 1: Prefill `407.75 t/s` | Decode `86.23 t/s` (`2957.05 ms`, Draft `143/197` = `72.59 %`)
+  - Run 2: Prefill `418.24 t/s` | Decode `90.25 t/s` (`2825.48 ms`, Draft `147/193` = `76.17 %`)
+  - Run 3: Prefill `417.82 t/s` | Decode `87.43 t/s` (`2916.68 ms`, Draft `143/199` = `71.86 %`)
+  - **Median:** **87.43 t/s Decode**
+
+*(Hinweis: Zwischen den Greedy-Läufen weichen die Token-Hashes leicht ab, u. a. durch laufend sich ändernde MoE-Cache-Belegung/CPU-vs-GPU-Reduktionsreihenfolge bzw. `unsafeAtomicAdd`. Für die Korrektheitsprüfung in Phase 2 wird daher `test-backend-ops` als strenger Referenztest genutzt.)*
+
+### 2.2 Isolierte `llama-bench` Baseline (ohne MTP)
+Befehl: `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 /home/dirk/Avalon/build/bin/llama-bench -m ... -fitt 1024 -fitc 16384 -fa 1 -ctk q8_0 -ctv q4_0 -b 4096 -ub 4096 -r 3`
+
+| Test | Ergebnis (`t/s`) | Bemerkung |
+|---|---:|---|
+| `pp2048` | `1440.52 ± 10.76` | Prefill 2048 Token |
+| `pp4096` | `1560.23 ± 2.49` | Prefill 4096 Token |
+| `tg128` | `42.97 ± 7.27` | Decode ohne vorigen 4k-Prefill (kalter Cache, hohe Varianz zwischen Rep 1–3) |
+| `tg128 @ d4096` | `53.17 ± 2.23` | Decode nach 4096-Token-Prefill (warmer Cache) |
+
+---
+
+## 3. Phase 1: `rocprofv3`-Profiling (gemessener Pass nach Warmup)
+
+### 3.1 Prefill (`pp4096`, `llama-bench` unter `rocprofv3`: `1599.27 t/s`)
+- **Kernel-Dispatches:** `2.731`, **Summe Kernel-Dauer:** `2545.91 ms` auf `2583.50 ms` Span (**98,5 % GPU-Auslastung**)
+- **H2D-Memcpy (überlappt auf Copy-Stream):** `9.922` Calls, `765.29 ms` Summe; D2H `39` Calls, `0.31 ms`
+- **Register-Spilling (`Scratch_Size > 0`):** nur `flash_attn_ext_f16<256,...>` (`24 B`, `1,84 %`)
+
+| Rang | Kernel | Anteil | Zeit (ms) | Aufrufe | Avg (us) | VGPR | LDS (B) | Scratch (B) | WG |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | `mul_mat_q<IQ5_K(46), 128, false, 30, true>` (`summed=true`) | **32,84 %** | 836,08 | 60 | 13934,7 | 240 | 0 | 0 | `32x8x1` |
+| 2 | `Cijk_Alik_Bljk_..._FMA_...` (hipBLAS Tensile BF16) | **13,05 %** | 332,28 | 197 | 1686,7 | 72 | 1536 | 0 | `256x1x1` |
+| 3 | `mul_mat_q<IQ6_K(47), 128, false, 30, true>` (`summed=true`) | **9,90 %** | 252,12 | 18 | 14006,5 | 256 | 0 | 0 | `32x8x1` |
+| 4 | `mul_mat_q<Q8_0(8), 128, false, 30, false>` | **9,78 %** | 248,90 | 330 | 754,2 | 216 | 0 | 0 | `32x8x1` |
+| 5 | `mul_mat_q<IQ4_K(45), 128, false, 30, false>` | **6,40 %** | 162,82 | 60 | 2713,6 | 200 | 0 | 0 | `32x8x1` |
+| 6 | `gated_delta_net_cuda<128, false, false, 4, false>` | 4,94 % | 125,82 | 30 | 4193,9 | 88 | 0 | 0 | `32x4x1` |
+| 7 | `dsv4_hc_pre_f32<true>` | 3,53 % | 89,78 | 79 | 1136,4 | 32 | 0 | 0 | `256x1x1` |
+| 8/9 | `rms_norm_mul_inject_f32<512, 4, true, false/true>` | 5,18 % | 131,71 | 77 | ~1710 | 64 | 0 | 0 | `512x1x1` |
+| 10 | `mul_mat_q<IQ5_K(46), 128, false, 30, false>` | 2,12 % | 54,06 | 18 | 3003,6 | 240 | 0 | 0 | `32x8x1` |
+| 11 | `flash_attn_ext_f16<256, 256, 16, 4, ...>` | 1,84 % | 46,82 | 10 | 4682,2 | 240 | 0 | 24 | `32x8x1` |
+
+*ISA-Befund (`llvm-objdump` auf `gfx1200`):* `mul_mat_q<IQ5_K, 128, ..., true>` enthält `64x global_atomic_add_f32 ... scope:SCOPE_DEV` + `64x global_store_b32` (gegenüber `0` Atomics bei `summed=false`); `mul_mat_q<IQ5_K, true>` läuft durchschnittlich `13,93 ms` (vs. `3,00 ms` bei `summed=false`!).
+
+### 3.2 Decode (`tg128`, `llama-bench` unter `rocprofv3`: `45.66 t/s`, 128 Tokens)
+- **Kernel-Dispatches:** `107.418`, **Summe Kernel-Dauer:** `2301.32 ms` auf `2764.07 ms` Span (**83,3 % GPU-Auslastung**)
+- **H2D-Memcpy:** `2.019` Calls, `168.01 ms` Summe
+- **Register-Spilling (`Scratch_Size > 0`):** nur `flash_attn_tile<256,...>` (`24 B`, `0,34 %`)
+
+| Rang | Kernel | Anteil | Zeit (ms) | Aufrufe | Avg (us) | VGPR | LDS (B) | Scratch (B) | WG |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | `mul_mat_vec_q<Q8_0(8), 1, false, ...>` (+ #10 `1, true, ...`: 2,29 %) | **37,33 %** (39,62 %) | 859,16 (911,83) | 15744 (+5120) | 54,6 | 16 | 1024 | 0 | `32x8x1` |
+| 2 | `k_moe_hosted_merge` | **10,14 %** | 233,24 | 5120 | 45,6 | 24 | 512 | 0 | `256x1x1` |
+| 3 | `qwen4_hc_up_pre_q8_0<1, 8, Q8_0(8)>` (+ #6 `BF16`: 5,55 %) | **6,39 %** (11,94 %) | 147,15 (274,84) | 5120 (+5120) | 28,7 | 88 | 0* | 0 | `1024x1x1` |
+| 4 | `qwen4_hc_k1_k2<1, BF16(30)>` (+ #8 `Q8_0`: 4,00 %) | **5,96 %** (9,96 %) | 137,23 (229,35) | 5120 (+4864) | 26,8 | 72 | 512 | 0 | `1024x1x1` |
+| 5 | `mul_mat_vec_q_moe<IQ4_K(45), 2, true, ...>` (alle `q_moe`: 13,13 %) | **5,67 %** (13,13 %) | 130,58 (302,11) | 3840 (+6400) | 34,0 | 72 | 0 | 0 | `32x1x1` |
+
+*\* `qwen4_hc_up_pre_q8_0` nutzt dynamisches Shared Memory.*
+
+---
+
+## 4. Phase 1: Bottleneck-Einschätzung & Priorisierte RDNA-4-Hypothesen
+
+### Bottleneck-Diagnose
+1. **Prefill (98,5 % GPU-busy, nicht PCIe-limitiert):**
+   - **Primär-Bottleneck (42,74 % / 1.088 ms):** Unkoaleszierte `SCOPE_DEV`-FP32-Atomics (`global_atomic_add_f32`) in `ggml_cuda_mmq_write_back_mma` (`summed=true`) für MoE-Down (`IQ5_K`/`IQ6_K`). Im `DATA_LAYOUT_J_MAJOR`-WMMA-Output liegen aufeinanderfolgende Lanes auf verschiedenen Token-Spalten `j`, dazu führt `row < 0` (`MMQ_SUM_STORE`) zu Warp-Divergenz zwischen Atomic-Add und Store.
+   - **Sekundär-Bottleneck (22,83 % + 4,94 %):** Avalon schaltet RDNA3-only-WMMA-Pfade (`dense-f16.cu`, `gdn-wmma.cu`, `moe-f16.cu`, `hc-mix.cu`, `qattn-i8.cu`) auf `gfx1200` ab. Für `BF16` fällt RDNA 4 auf langsamen skalaren hipBLAS-Tensile-FMA (`MT64x32x8_..._FMA`, 13,05 %) zurück; dichte `Q8_0`-Projektionen laufen über DP4A/IU8-MMQ (9,78 %).
+2. **Decode (83,3 % GPU-busy):**
+   - **VRAM-Bandbreite + Launch-Geometrie (`39,62 %` in `Q8_0`-MMVQ):** In `mmvq.cu` ist `MMVQ_PARAMETERS_RDNA4` auf `nwarps=8` (1 Row/Block) für `ncols_dst=1` und `nwarps=1` für `ncols_dst=2..4` (MTP-Verifikation) gesetzt, während die RDNA3-`small_k`-Optimierung (`rows_per_block = nwarps` für kurze `K`-Matrizen) fehlt.
+   - **Zusätzlich (nicht-MMVQ):** `k_moe_hosted_merge` (10,14 % GPU-Spin/Merge auf CPU-Experten + ~16,7 % Host/CPU-Gap im Span) sowie `qwen4_hc_*` (21,90 % bei `1024`-Thread-WGs auf `32` CUs).
+   - **Register-Spilling:** Vernachlässigbar (< 2 % in Prefill, 0,34 % in Decode).
+
+### Top-3 Optimierungshypothesen (isoliert über `#if defined(__gfx1200__) || defined(__gfx1201__)` / `GGML_CUDA_CC_IS_RDNA4`)
+1. **Hypothese 1 (Prefill, ~42,74 % Zielanteil): Koaleszierter LDS-Transpositions-Writeback für `mmq_summed_store` in `ggml/src/ggml-cuda/mmq.cuh`**
+   - Für `summed == true` die WMMA-Akkumulatoren pro Token-Spalte `j` über das ohnehin für die K-Schleife genutzte Shared Memory (`x_tile` / `y_tile`) transponieren, sodass alle 32 Lanes einer Wave koaleszierte, aufeinanderfolgende `i`-Elemente derselben Token-Zeile (`ids_dst[j]*stride + i..i+31`) schreiben bzw. atomar addieren (eliminiert Scatter + Divergenz zwischen `row < 0` Store und `unsafeAtomicAdd`).
+2. **Hypothese 2 (Prefill, ~22,83 % Zielanteil): RDNA-4-FP16-WMMA-Pfad in `ggml/src/ggml-cuda/dense-f16.cu`**
+   - Portierung von `dense-f16.cu` auf `gfx1200`/`gfx1201` mit `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`, `v8h` (`__attribute__((ext_vector_type(8))) _Float16`) Fragment-Loads und RDNA-4-`DATA_LAYOUT_J_MAJOR`-Mapping (`8*hi + e` für Ergebnis-Zeile `m`), aktiviert über `GGML_CUDA_CC_IS_RDNA4(cc)`. Ersetzt den skalaren Tensile-FMA-Fallback (13,05 %) sowie `mul_mat_q<Q8_0>` für große dichte Batches (9,78 %).
+3. **Hypothese 3 (Decode + MTP, ~39,62 % Zielanteil): RDNA-4-`MMVQ`-Tuning (`small_k`, `nwarps` für `ncols_dst=1` und `ncols_dst=2..4`) in `ggml/src/ggml-cuda/mmvq.cu`**
+   - Freischalten von `small_k` (`rows_per_block = nwarps`) auf `MMVQ_PARAMETERS_RDNA4` für kurze `K`-Matrizen (z. B. `ffn_down_shexp` `K=512`), Test von `nwarps=2/4` vs. `8` für `Q8_0` (`ncols_dst=1`) sowie Anhebung von `nwarps=1` auf `4` für `ncols_dst=2..4` (relevant für MTP `--spec-draft-n-max 2` mit bis zu 3 Token pro Verifikationsschritt).
+
+*(Nachgelagerte Kandidaten für spätere Runden: `qwen4-hc.cu` kleinere Workgroups für >32-CU-Occupancy im Decode; `gdn-wmma.cu` Portierung für 4,94 % GDN-Prefill.)*
+
+---
+
+## 5. Versuchstabelle (Phase 2)
+
+| Versuch | Hypothese | Geänderte Datei | Build | Korrektheitstest | Prefill (t/s) | Decode (t/s) | Fazit |
+|---|---|---|---|---|---:|---:|---|
+| 0 (Baseline) | — (Commit `26bffae`) | — | OK | Baseline | `1503.06` (Server MTP) / `1560.23` (`llama-bench pp4096`) | `94.64` (Server MTP long) / `87.43` (short) / `53.17` (`tg128@d4096`) | Baseline |
+| 1 (H1) | Koaleszierter LDS-Transpositions-Writeback für `mmq_summed_store` (`#if defined(__gfx1200__) \|\| defined(__gfx1201__)`) | `ggml/src/ggml-cuda/mmq.cuh` | OK | `MUL_MAT_ID` 1014/1014 OK, `MUL_MAT(iq4/5/6_k)` 39/39 OK, Server-Text kohärent | `1758.15` (Server MTP, **+17,0 %**) / `1780.54` (`pp2048`, **+23,6 %**) / `1777.52` (`pp4096`, **+13,9 %**) | `93.53` (MTP long) / `83.99` (short) / `53.29` (`tg128@d4096`) | **Keep** (`IQ5_K`/`IQ6_K` `summed=true` Kernelzeit -30 %) |
