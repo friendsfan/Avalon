@@ -22,16 +22,29 @@
 #define HC_MIX_HIP 1
 #if defined(RDNA3)
 #define HC_MIX_DEVICE 1
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+#define HC_MIX_DEVICE_GFX12 1
 #endif
 
 namespace {
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
+typedef _Float16 v8h  __attribute__((ext_vector_type(8)));
 typedef float    v8f  __attribute__((ext_vector_type(8)));
 typedef _Float16 h2   __attribute__((ext_vector_type(2)));
 struct u4 { uint32_t x, y, z, w; };
 constexpr int HLD = 72;   // halves per LDS row: 64 values + 8
 
+__device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return *(const uint16_t *) p; }
+__device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | (ld16(p + 2) << 16); }
+#if defined(HC_MIX_DEVICE_GFX12)
+__device__ __forceinline__ v8f wmma(const v8h a, const v8h b, const v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ v8h ldf(const _Float16 * p, const int hi) {   // 8 halves, 16-byte aligned
+    return __builtin_bit_cast(v8h, *(const u4 *) (p + hi*8));
+}
+#else
 __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
 #if defined(HC_MIX_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -40,13 +53,12 @@ __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
     return c;
 #endif // defined(HC_MIX_DEVICE)
 }
-__device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return *(const uint16_t *) p; }
-__device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | (ld16(p + 2) << 16); }
-__device__ __forceinline__ v16h ldf(const _Float16 * p) {   // 16 halves, 32-byte aligned
+__device__ __forceinline__ v16h ldf(const _Float16 * p, const int /*hi*/) {   // 16 halves, 32-byte aligned
     const u4 * q = (const u4 *) p;
     struct { u4 a, b; } t{q[0], q[1]};
     return __builtin_bit_cast(v16h, t);
 }
+#endif // defined(HC_MIX_DEVICE_GFX12)
 // 4 int8 times a scale as 4 FP16 (two words): a code c as the half 1024 + (c ^ 128), minus 1152, times the scale
 __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint32_t & w0, uint32_t & w1) {
     const h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
@@ -162,9 +174,9 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
             if (on) {
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
-                    const v16h B0 = ldf(&bt[64*wn + l16][16*q]), B1 = ldf(&bt[64*wn + 16 + l16][16*q]);
-                    const v16h B2 = ldf(&bt[64*wn + 32 + l16][16*q]), B3 = ldf(&bt[64*wn + 48 + l16][16*q]);
-                    const v16h A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
+                    const auto B0 = ldf(&bt[64*wn + l16][16*q], hi), B1 = ldf(&bt[64*wn + 16 + l16][16*q], hi);
+                    const auto B2 = ldf(&bt[64*wn + 32 + l16][16*q], hi), B3 = ldf(&bt[64*wn + 48 + l16][16*q], hi);
+                    const auto A0 = ldf(&wt[32*wm + l16][16*q], hi), A1 = ldf(&wt[32*wm + 16 + l16][16*q], hi);
                     acc[0][0] = wmma(A0, B0, acc[0][0]);
                     acc[0][1] = wmma(A0, B1, acc[0][1]);
                     acc[0][2] = wmma(A0, B2, acc[0][2]);
@@ -188,6 +200,54 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
         if (!on) {
             continue;
         }
+#if defined(HC_MIX_DEVICE_GFX12)
+        // element i of a lane: row 32 wm + 16 mt + 8 hi + i, i.e. stream (i & 3) of value d0 + 8 wm + 4 mt + 2 hi + (i >> 2)
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                const int r = 64*wn + 16*nt + l16;
+                const int tok = tok0 + min(r, nrows - 1), dd = d0 + 8*wm + 4*mt + 2*hi;
+                float x0[4], x1[4];
+                if (a.lazy) {
+                    if (a.res16) {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            const _Float16 * p = (const _Float16 *) a.res + (int64_t) tok*a.res_tok + c*a.res_s1 + dd;
+                            const float wc = a.xn[(int64_t) tok*4 + c];
+                            x0[c] = wc*(float) p[0]*a.w[c*NE + dd];
+                            x1[c] = wc*(float) p[1]*a.w[c*NE + dd + 1];
+                        }
+                    } else {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            const float2 rv = *(const float2 *) ((const float *) a.res + (int64_t) tok*a.res_tok + c*a.res_s1 + dd);
+                            const float2 wv = *(const float2 *) (a.w + c*NE + dd);
+                            const float wc = a.xn[(int64_t) tok*4 + c];
+                            x0[c] = wc*rv.x*wv.x;
+                            x1[c] = wc*rv.y*wv.y;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        const float2 xv = *(const float2 *) (a.xn + (int64_t) tok*a.xn_tok + c*NE + dd);
+                        x0[c] = xv.x;
+                        x1[c] = xv.y;
+                    }
+                }
+                float m0 = 0.0f, m1 = 0.0f;
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    m0 += x0[c]/(1.0f + __expf(-acc[mt][nt][c]));
+                    m1 += x1[c]/(1.0f + __expf(-acc[mt][nt][4 + c]));
+                }
+                if (r < nrows) {
+                    *(float2 *) (a.out + (int64_t) (tok0 + r)*a.out_tok + dd) =
+                        make_float2(a.scale*m0, a.scale*m1);
+                }
+            }
+#else
         // element i of a lane: the item's row 32 wm + 16 mt + 2 i + hi, i.e. value 8 wm + 4 mt + i / 2 of stream 2 (i & 1) + hi
 #pragma unroll
         for (int mt = 0; mt < 2; mt++)
@@ -231,6 +291,7 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
                         make_float4(a.scale*m[0], a.scale*m[1], a.scale*m[2], a.scale*m[3]);
                 }
             }
+#endif
     }
 }
 
@@ -285,11 +346,11 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     for (int c = 0; c < 4; c++) acc[c] = (v8f) 0.0f;
 #pragma unroll
     for (int ks = 0; ks < K; ks += 16) {
-        const v16h A = ldf(arow + ks);
+        const auto A = ldf(arow + ks, hi);
 #pragma unroll
-        for (int c = 0; c < 4; c++) acc[c] = wmma(A, ldf(&sW[c*16 + l16][ks]), acc[c]);
+        for (int c = 0; c < 4; c++) acc[c] = wmma(A, ldf(&sW[c*16 + l16][ks], hi), acc[c]);
     }
-    // element i of a lane: token t0 + 2 i + hi, value d0 + l16, of stream c in acc[c]
+    // RDNA3: token t0 + 2 i + hi; RDNA4: token t0 + 8 hi + i, value d0 + l16, of stream c in acc[c]
     const int d = d0 + l16;
     float wn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (MODE != 0) {
@@ -298,7 +359,11 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     }
 #pragma unroll
     for (int i = 0; i < 8; i++) {
+#if defined(HC_MIX_DEVICE_GFX12)
+        const int t = t0 + 8*hi + i;
+#else
         const int t = t0 + 2*i + hi;
+#endif
         if (t >= a.T) {
             continue;
         }
@@ -461,7 +526,7 @@ bool ggml_cuda_hc_upmix_supported(const int cc, const ggml_tensor * mm, const gg
     // W_up Q8_0, or BF16 (Qwen4-35B-A3B's hc_ffn_up), contiguous rows
     const bool w_ok = w->type == GGML_TYPE_Q8_0 ? w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 :
                       w->type == GGML_TYPE_BF16 && w->nb[0] == 2 && w->nb[1] == (size_t) K*2 && (uintptr_t) w->data % 16 == 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && w_ok && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
         pre->type == GGML_TYPE_F32 && ggml_get_op_params_i32(pre, 1) != 0 && ggml_get_op_params_i32(mm, 3) == GGML_PREC_DEFAULT &&
         K % 64 == 0 && n_embd % 32 == 0 && xn->ne[1] == 4 && w->ne[1] == 4*n_embd && w->ne[2] == 1 && w->ne[3] == 1 &&
         lo->ne[0] == K && lo->ne[2] == 1 && T >= 256 && xn->ne[2] == T && xn->ne[3] == 1 && pre->ne[0] == n_embd && pre->ne[1] == T &&
