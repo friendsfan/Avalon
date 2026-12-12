@@ -162,3 +162,24 @@ Befehl: `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 /home/dirk/Avalon/build/bin/llama
 | R2-H1b | `qwen4_hc_up_pre_q8_0` mit 512-Thread-WGs (`__launch_bounds__(512, 2)`, 2 WGs/CU auf RDNA 4) | `ggml/src/ggml-cuda/qwen4-hc.cu` | OK | `DSV4_HC_.*\|QWEN4_HC_.*` 89/89 OK, Server-Text kohärent | `1666.10` (Server, Prefill unberührt) | `84.14` (MTP long) / `91.38` (short) / `52.32` (`tg128`) / `46.39` (`tg128@d4096`) / `45.56` (`tg128` unter `rocprofv3`) | **Keep** (`up_pre` `272,54 [Base] / 277,41 [H1a] -> 249,99 ms` [**-8,3 % / -9,9 %**]; `<Q8_0>` `148,40 -> 123,63 ms` [**-16,7 %**]; `llama-bench tg128` +1,1 %) |
 | R2-H2 | RDNA-4-FP16-WMMA-Portierung für fused HC Up-Mix (`k_hc_upmix` / `k_hc_upmix2` + Lazy Streams, `__gfx1200__`/`__gfx1201__`) | `ggml/src/ggml-cuda/hc-mix.cu` | OK | `DSV4_HC_.*\|QWEN4_HC_.*` 89/89 OK (Default & `UPMIX_NT=256`), Server-Text kohärent | `2084.74` (`pp2048`, **+6,5 %**) / **`2230.36`** (`pp4096`, **+12,0 %**) / `2132.19` (`pp4096` unter `rocprofv3`) | `52.63` (`tg128`) / `46.65` (`tg128@d4096`) / `81.03` (MTP long, CPU-Expert-Page-In-Spike 358 ms) / `89.05` (short) | **Keep** (`pp4096` Gesamt-Kernelzeit `4273,84 -> 3756,70 ms` [**-12,1 %**]; `dsv4_hc_pre` `276 ms` eliminiert, `k_hc_upmix2` `79,75 ms`, `rms_norm_mul_inject` `-166,8 ms`) |
 | R2-H3 | RDNA-4-FP16-WMMA-Portierung für Chunk-GDN (`gdn-wmma.cu`, C16 Standard; C64 getestet & langsamer; `gdn_f16` auf RDNA 4 deaktiviert) | `ggml/src/ggml-cuda/gdn-wmma.cu` | OK | `GATED_DELTA_NET` 112/112 OK (C16 & C64), Server-Text kohärent | **`2191.83`** (`pp2048`, +5,1 %) / **`2350.69`** (`pp4096`, **+18,1 % vs. R2-Base**) / `2087.50` Median (Peak `2244.57` Server) | **`87.95`** (MTP long, **+11,7 % vs. R2-Base**) / `88.17` (short, `93.32` Peak) / `52.18` (`tg128`) / `46.64` (`tg128@d4096`) | **Keep** (`C16`: `pp4096` Gesamt-Kernelzeit `3756,70 -> 3442,02 ms` [**-8,4 % / -19,5 % vs. R2-Base**], GDN `250,69 -> 64,09 ms` [**3,91x schneller**]; `C64` verworfen wg. `101,87 ms` / `64512 B` LDS) |
+
+### Endergebnis Runde 2: `R2-Base` (`27fd43d`) vs. `R2-Final` (`rdna4-kernel-tuning-r2`)
+
+#### Behaltene Commits auf `rdna4-kernel-tuning-r2`
+1. `8da73072c` — `ggml/src/ggml-cuda/qwen4-hc.cu`: `qwen4_hc_k1_k2` mit `512`-Thread-Workgroups (`__launch_bounds__(512, 2)`, zweisegmentige `qwen4_hc_combine_norm_body` unter `#if defined(__gfx1200__) || defined(__gfx1201__)`, Host-Dispatch über `GGML_CUDA_CC_IS_RDNA4`).
+2. `35e29bd63` — `ggml/src/ggml-cuda/qwen4-hc.cu`: `qwen4_hc_up_pre_q8_0` mit `512`-Thread-Workgroups (2 WGs/CU, `QK8_1`-Block über 2 Warp-Iterationen bei `512` Threads).
+3. `ff2acf720` — `ggml/src/ggml-cuda/hc-mix.cu`: RDNA-4-FP16-WMMA-Portierung (`k_hc_upmix` & `k_hc_upmix2` inkl. Lazy-Streams über `HC_MIX_DEVICE_GFX12` und `GGML_CUDA_CC_IS_RDNA4`).
+4. `6e0bf7302` — `ggml/src/ggml-cuda/gdn-wmma.cu`: RDNA-4-FP16-WMMA-Portierung (`gdn_wmma_prep/scan` & `gdn_c64_prep/scan` über `GDN_WMMA_DEVICE_GFX12` und `GGML_CUDA_CC_IS_RDNA4`; Standard-`C16` schneller als `C64`; `ggml_cuda_gdn_f16()` auf RDNA 4 deaktiviert, da `GGML_CUDA_GDN_F16=1` dort einen `MMQ`-Speicherfehler auslöste).
+
+#### Vorher-Nachher-Vergleich Runde 2 & kumuliert ab Phase-1-Baseline (`26bffae`)
+
+| Metrik | R1-Base (`26bffae`) | R2-Base (`27fd43d`) | R2-Final (`6e0bf7302`) | Delta vs. R2-Base | Delta vs. R1-Base |
+|---|---:|---:|---:|---:|---:|
+| **`llama-bench` `pp4096`** | `1560.23 ± 2.49 t/s` | `1990.62 ± 4.16 t/s` | **`2350.69 ± 4.47 t/s`** | **+18,1 %** | **+50,7 %** |
+| **`llama-bench` `pp2048`** | `1440.52 ± 10.76 t/s` | `1956.79 ± 20.93 t/s` | **`2191.83 ± 13.93 t/s`** | **+12,0 %** | **+52,2 %** |
+| **`rocprofv3` `pp4096` Gesamt-Kernelzeit** | `5083.63 ms` (Skala 2 Pässe) | `4273.84 ms` | **`3442.02 ms`** | **-19,5 %** | **-32,3 %** |
+| **`avalon-server-qwen4` Long Prefill (Median)** | `1503.06 t/s` | `1877.88 t/s` | **`2087.50 t/s`** (Peak `2244.57`) | **+11,2 %** (Peak +19,5 %) | **+38,9 %** |
+| **`avalon-server-qwen4` Long Decode (MTP, Median)** | — | `78.71 t/s` *(4058 tok)* | **`87.95 t/s`** *(4058 tok)* | **+11,7 %** | — |
+| **`llama-bench` `tg128 @ d4096`** | `53.17 ± 2.23 t/s` | `45.94 ± 6.92 t/s` | **`46.64 ± 7.12 t/s`** | +1,5 % (keine Regression) | — |
+
+*(Abschließende Verifikation nach letztem Code-Commit `6e0bf7302`: `test-backend-ops -b ROCm0 -o 'DSV4_HC_.*|QWEN4_HC_.*|GATED_DELTA_NET'` **206/206 OK**, `git diff main -- ggml/src/ggml-cuda/` ausschließlich auf `__gfx1200__`/`__gfx1201__` bzw. `GGML_CUDA_CC_IS_RDNA4` beschränkt.)*
