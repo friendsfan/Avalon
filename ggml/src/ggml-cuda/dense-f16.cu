@@ -24,6 +24,8 @@
 #define DENSE_F16_HIP 1
 #if defined(RDNA3)
 #define DENSE_F16_DEVICE 1
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+#define DENSE_F16_DEVICE_GFX12 1
 #endif
 
 namespace {
@@ -38,6 +40,17 @@ constexpr int BM = 128, BN = 256, BK = 64, LDK = BK + 8, GM = 8;
 // small products (a weight of 0.01 times a norm weight of 0.01) stay above FP16's subnormals (6.1e-5)
 constexpr float WN_GAIN = 256.0f;
 
+#if defined(DENSE_F16_DEVICE_GFX12)
+typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ v8f wmma(const v8h a, const v8h b, const v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+static __device__ __forceinline__ v8h frag(const _Float16 * p, const int hi) {
+    return __builtin_bit_cast(v8h, *(const u4 *) (p + hi*8));
+}
+#else
 static __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
 #if defined(DENSE_F16_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -47,10 +60,11 @@ static __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f
 #endif // defined(DENSE_F16_DEVICE)
 }
 
-static __device__ __forceinline__ v16h frag(const _Float16 * p) {
+static __device__ __forceinline__ v16h frag(const _Float16 * p, const int /*hi*/) {
     struct { u4 a, b; } t{*(const u4 *) p, *(const u4 *) (p + 8)};
     return __builtin_bit_cast(v16h, t);
 }
+#endif // defined(DENSE_F16_DEVICE_GFX12)
 
 static __device__ __forceinline__ uint32_t pack(const float a, const float b) {
     const v2h v = {(_Float16) a, (_Float16) b};
@@ -171,8 +185,8 @@ static __device__ __forceinline__ void dense_f16_body(const char * __restrict__ 
         }
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const v16h a0 = frag(&sA[ar][ks]), a1 = frag(&sA[ar + 16][ks]), a2 = frag(&sA[ar + 32][ks]), a3 = frag(&sA[ar + 48][ks]);
-            const v16h b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]), b3 = frag(&sB[br + 48][ks]);
+            const auto a0 = frag(&sA[ar][ks], hi), a1 = frag(&sA[ar + 16][ks], hi), a2 = frag(&sA[ar + 32][ks], hi), a3 = frag(&sA[ar + 48][ks], hi);
+            const auto b0 = frag(&sB[br][ks], hi), b1 = frag(&sB[br + 16][ks], hi), b2 = frag(&sB[br + 32][ks], hi), b3 = frag(&sB[br + 48][ks], hi);
 #define DENSE_F16_ROW(i, a)             \
     acc[i][0] = wmma(a, b0, acc[i][0]); \
     acc[i][1] = wmma(a, b1, acc[i][1]); \
@@ -194,14 +208,22 @@ static __device__ __forceinline__ void dense_f16_body(const char * __restrict__ 
                 // the lane's first token, opaque to the compiler, and the last stream's scale applied here, not as the
                 // values are written: else the tokens' addresses and scales were kept across the loop over the stages,
                 // 64 registers spilled (a private segment: scratch memory for the queue, +43 MiB of VRAM at the peak)
+#if defined(DENSE_F16_DEVICE_GFX12)
+                int mt = m0 + 64*wm + 8*hi;
+#else
                 int mt = m0 + 64*wm + hi;
+#endif
                 __asm__ volatile("" : "+v"(mt));
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
                     v8f f;
 #pragma unroll
                     for (int e = 0; e < 8; e++) {
+#if defined(DENSE_F16_DEVICE_GFX12)
+                        const float * sm = scales + (size_t) min(mt + 16*i + e, M - 1)*NS + c;
+#else
                         const float * sm = scales + (size_t) min(mt + 16*i + 2*e, M - 1)*NS + c;
+#endif
                         f[e] = more ? sm[0]/sm[1] : sm[0]*(1.0f/WN_GAIN);
                     }
 #pragma unroll
@@ -224,7 +246,11 @@ static __device__ __forceinline__ void dense_f16_body(const char * __restrict__ 
             }
 #pragma unroll
             for (int e = 0; e < 8; e++) {
+#if defined(DENSE_F16_DEVICE_GFX12)
+                const int m = m0 + 64*wm + 16*i + 8*hi + e;
+#else
                 const int m = m0 + 64*wm + 16*i + 2*e + hi;
+#endif
                 if (m < M) {
                     Y[(size_t) m*ldy + n] = acc[i][j][e];
                 }
@@ -264,13 +290,16 @@ bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const g
     static const bool bf16 = !getenv("GGML_CUDA_DENSE_F16_BF16") || atoi(getenv("GGML_CUDA_DENSE_F16_BF16")) != 0;
     // Q8_0 rows at a stride above their size too (a view of some of each row's blocks: the halves of the MTP draft's
     // eh_proj, LLAMA_MTP_PF & 2), which the weight's conversion reads row by row
-    const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? src0->ne[1] >= min_rows && src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
+    // On RDNA4 (gfx1200/gfx1201), native INT8 WMMA in MMQ<Q8_0> outperforms FP16 dense-f16 on Q8_0;
+    // use dense-f16 only for BF16 weights to replace scalar-FMA hipBLAS Tensile.
+    const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? !GGML_CUDA_CC_IS_RDNA4(cc) && src0->ne[1] >= min_rows &&
+                                                     src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
                                                      src0->nb[1] >= ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) &&
                                                      src0->nb[1] % 2 == 0 && (uintptr_t) src0->data % 2 == 0 :
                       src0->type == GGML_TYPE_BF16 ? bf16 && src0->ne[1] >= 64 && src0->nb[1] == (size_t) src0->ne[0]*sizeof(uint16_t) &&
                                                      src0->nb[0] == sizeof(uint16_t) : false;
     static const int64_t min_tok  = getenv("GGML_CUDA_DENSE_F16_MIN_TOKENS") ? atoll(getenv("GGML_CUDA_DENSE_F16_MIN_TOKENS")) : 512;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && w_ok && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[0] % BK == 0 && src1->ne[1] >= min_tok && src1->ne[0] == src0->ne[0] &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
@@ -290,7 +319,7 @@ bool ggml_cuda_dense_f16_image_applies(const int cc, const ggml_tensor * src0, c
     // or a BF16 one, contiguous (Qwen4-35B-A3B's hc_ffn_down, 256 rows x 8192)
     const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) :
                       src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(uint16_t) && src0->nb[1] == (size_t) src0->ne[0]*sizeof(uint16_t);
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok &&
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && w_ok &&
         dst->type == GGML_TYPE_F32 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[0] % BK == 0 && src1->ne[1] >= 512 && src1->ne[0] == src0->ne[0] &&
         dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0 && src0->ne[1] < (1 << 30) && src1->ne[1] < (1 << 30);
