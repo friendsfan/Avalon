@@ -736,8 +736,35 @@ static __device__ __forceinline__ void qwen4_hc_up_pre_body(const qwen4_hc_k3_ar
     qwen4_hc_load_shared<T*QWEN4_HC_K3_MAX_LO>(a.lo, T*n_lo, smem);
     __syncthreads();
 
-    const int e = bx * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int n_warps = blockDim.x / WARP_SIZE;
+    const int slot_end = a.mixed_q8_1 ? QK8_1 : n_warps;
+    for (int slot = threadIdx.x / WARP_SIZE; slot < slot_end; slot += n_warps) {
+        const int e = bx * slot_end + slot;
+        if (e < n_embd) {
+            const int c = lane >> 3;
+            const int k = lane & 7;
+
+            float acc[T];
+            qwen4_hc_row_q8_0_f32<T, NB, WT>((const char *) a.w + ((size_t) (e + min(c, hc - 1)*n_embd)) * qwen4_hc_row_bytes<WT>(n_lo),
+                    nb, smem, k, acc);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float m = (c < hc && k == 0) ? a.xn[((size_t) t*hc + c) * n_embd + e] / (1.0f + expf(-acc[t])) : 0.0f;
+                m += __shfl_xor_sync(0xffffffff, m, 8, WARP_SIZE);
+                m += __shfl_xor_sync(0xffffffff, m, 16, WARP_SIZE);
+                if (lane == 0) {
+                    a.mixed[(size_t) t*n_embd + e] = a.scale * m;
+                    if (a.mixed_q8_1) {
+                        smem[T*n_lo + t*QK8_1 + slot] = a.scale * m;
+                    }
+                }
+            }
+        }
+    }
+#else
+    const int e = bx * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     if (e < n_embd) {
         const int c = lane >> 3;
         const int k = lane & 7;
@@ -758,6 +785,7 @@ static __device__ __forceinline__ void qwen4_hc_up_pre_body(const qwen4_hc_k3_ar
             }
         }
     }
+#endif
     if (a.mixed_q8_1) {
         // warp t quantizes the QK8_1 outputs of token t, lane = index in the block (quantize_q8_1's layout)
         __syncthreads();
@@ -779,8 +807,12 @@ static __device__ __forceinline__ void qwen4_hc_up_pre_body(const qwen4_hc_k3_ar
 // mixed_q8_1 (null: none): the q8_1 of mixed as quantize_q8_1 writes it, for the product that reads it; then a
 // workgroup has QK8_1 warps (n_embd % QK8_1 == 0): its outputs are one q8_1 block per token. Up to 1024 threads: the
 // bound keeps NVIDIA's compiler at 64 registers (66 - 67 at 7 - 8 tokens without it: the launch failed on an A4000)
-template <int T, int NB = 0, ggml_type WT = GGML_TYPE_Q8_0>
-static __global__ void __launch_bounds__(1024, 1) qwen4_hc_up_pre_q8_0(
+template <int T, int NB = 0, ggml_type WT = GGML_TYPE_Q8_0, int MAX_THREADS = 1024>
+#if defined(__gfx1200__) || defined(__gfx1201__)
+static __global__ void __launch_bounds__(MAX_THREADS, MAX_THREADS <= 512 ? 2 : 1) qwen4_hc_up_pre_q8_0(
+#else
+static __global__ void __launch_bounds__(MAX_THREADS, 1) qwen4_hc_up_pre_q8_0(
+#endif
         const void * w, const float * lo, const float * xn, float * mixed,
         int n_lo, int n_embd, int hc, float scale, block_q8_1 * mixed_q8_1) {
     extern __shared__ float qwen4_hc_k3_smem[];
@@ -845,41 +877,51 @@ void ggml_cuda_mul_mat_q8_0_f32(ggml_backend_cuda_context & ctx, const ggml_tens
     }
 }
 
-template <int T, ggml_type WT>
+template <int T, ggml_type WT, int MAX_THREADS = 1024>
 static void qwen4_hc_up_pre_launch(int grid, int block, size_t smem, cudaStream_t stream,
         const void * w, const float * lo, const float * xn, float * mixed,
         int n_lo, int n_embd, int hc, int T_run, float scale, block_q8_1 * mixed_q8_1) {
     if constexpr (T > 1) {
         if (T_run < T) {
-            qwen4_hc_up_pre_launch<T - 1, WT>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc, T_run, scale, mixed_q8_1);
+            qwen4_hc_up_pre_launch<T - 1, WT, MAX_THREADS>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc, T_run, scale, mixed_q8_1);
             return;
         }
     }
-    qwen4_hc_up_pre_q8_0<T, 0, WT><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
+    qwen4_hc_up_pre_q8_0<T, 0, WT, MAX_THREADS><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
 }
 
 // one token: the kernel with nb = n_lo / QK8_0 known at compile time (NB down to 1), the generic one past the bound
-template <int NB, ggml_type WT>
+template <int NB, ggml_type WT, int MAX_THREADS = 1024>
 static void qwen4_hc_up_pre_launch_1(int grid, int block, size_t smem, cudaStream_t stream,
         const void * w, const float * lo, const float * xn, float * mixed,
         int n_lo, int n_embd, int hc, float scale, block_q8_1 * mixed_q8_1) {
     if constexpr (NB > 1) {
         if (n_lo / QK8_0 < NB) {
-            qwen4_hc_up_pre_launch_1<NB - 1, WT>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
+            qwen4_hc_up_pre_launch_1<NB - 1, WT, MAX_THREADS>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
             return;
         }
     }
     if (n_lo / QK8_0 == NB) {
-        qwen4_hc_up_pre_q8_0<1, NB, WT><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
+        qwen4_hc_up_pre_q8_0<1, NB, WT, MAX_THREADS><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
     } else {
-        qwen4_hc_up_pre_q8_0<1, 0, WT><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
+        qwen4_hc_up_pre_q8_0<1, 0, WT, MAX_THREADS><<<grid, block, smem, stream>>>(w, lo, xn, mixed, n_lo, n_embd, hc, scale, mixed_q8_1);
     }
 }
 
 template <ggml_type WT>
 static void qwen4_hc_up_pre_launch_t(int grid, int block, size_t smem, cudaStream_t stream,
         const void * w, const float * lo, const float * xn, float * mixed,
-        int n_lo, int n_embd, int hc, int T, float scale, block_q8_1 * mixed_q8_1) {
+        int n_lo, int n_embd, int hc, int T, float scale, block_q8_1 * mixed_q8_1, bool rdna4) {
+    if (rdna4 && block == 512) {
+        if (T == 1) {
+            qwen4_hc_up_pre_launch_1<QWEN4_HC_K3_MAX_LO / QK8_0, WT, 512>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc,
+                    scale, mixed_q8_1);
+        } else {
+            qwen4_hc_up_pre_launch<QWEN4_HC_MAX_TOKENS, WT, 512>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc, T,
+                    scale, mixed_q8_1);
+        }
+        return;
+    }
     if (T == 1) {
         qwen4_hc_up_pre_launch_1<QWEN4_HC_K3_MAX_LO / QK8_0, WT>(grid, block, smem, stream, w, lo, xn, mixed, n_lo, n_embd, hc,
                 scale, mixed_q8_1);
@@ -1084,15 +1126,16 @@ int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * c
         // the q8_1 of the output too when the next quantized product reads it: QK8_1 warps per workgroup, the
         // outputs of a workgroup quantized together at the end
         block_q8_1 * q8_1 = n_embd % QK8_1 == 0 ? (block_q8_1 *) ggml_cuda_q8_1_produce(ctx, cgraph, span3.idx[1]) : nullptr;
-        const int warps = q8_1 ? QK8_1 : QWEN4_HC_K3_THREADS / WARP_SIZE;
+        const bool rdna4 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
+        const int warps = q8_1 ? (rdna4 ? 16 : QK8_1) : QWEN4_HC_K3_THREADS / WARP_SIZE;
         const size_t smem = (size_t) T * (n_lo + (q8_1 ? QK8_1 : 0)) * sizeof(float);
-        const int grid = (n_embd + warps - 1) / warps;
+        const int grid = q8_1 ? (n_embd / QK8_1) : ((n_embd + warps - 1) / warps);
         if (mm->src[0]->type == GGML_TYPE_BF16) {
             qwen4_hc_up_pre_launch_t<GGML_TYPE_BF16>(grid, warps*WARP_SIZE, smem, stream, mm->src[0]->data, lo_d,
-                    (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T, ggml_get_op_params_f32(pre, 0), q8_1);
+                    (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T, ggml_get_op_params_f32(pre, 0), q8_1, rdna4);
         } else {
             qwen4_hc_up_pre_launch_t<GGML_TYPE_Q8_0>(grid, warps*WARP_SIZE, smem, stream, mm->src[0]->data, lo_d,
-                    (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T, ggml_get_op_params_f32(pre, 0), q8_1);
+                    (const float *) xn->data, (float *) pre->data, n_lo, n_embd, hc, T, ggml_get_op_params_f32(pre, 0), q8_1, rdna4);
         }
         return span3.n_all - 1;
     }
