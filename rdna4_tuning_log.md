@@ -143,3 +143,19 @@ Befehl: `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 /home/dirk/Avalon/build/bin/llama
 | **`llama-bench` `pp4096`** | `1560.23 ± 2.49 t/s` | **`2082.97 ± 9.91 t/s`** | **+33,5 %** |
 | **`llama-bench` `tg128 @ d4096` (warmer Cache)** | `53.17 ± 2.23 t/s` | **`53.58 ± 2.39 t/s`** | **+0,8 %** (keine Regression) |
 | **`rocprofv3` `pp4096` Gesamt-Kernelzeit (H2b-Stand)** | `5083.63 ms` | `3917.45 ms` | **-22,9 %** |
+
+
+---
+
+## 7. Runde 2 (Basis: `27fd43d`, Branch `rdna4-kernel-tuning-r2`)
+
+### Baseline-Messwerte Runde 2 (`27fd43d`)
+- **`avalon-server-qwen4` (MTP, ~4058 Prompt-Tokens):** Long Prefill **`1877.88 t/s`** | Long Decode **`78.71 t/s`** | Short Decode **`91.23 t/s`**
+- **`llama-bench`:** `pp2048` **`1956.79 ± 20.93 t/s`** | `pp4096` **`1990.62 ± 4.16 t/s`** | `tg128` **`53.71 ± 2.97 t/s`** | `tg128 @ d4096` **`45.94 ± 6.92 t/s`**
+- **`rocprofv3` Decode (`tg128`, 2 Pässe = `2533.82 ms`):** `qwen4_hc_up_pre_q8_0<1,8,Q8_0>` `143.66 ms` (5,67 %) + `<1,8,BF16>` `128.88 ms` (5,09 %) + `qwen4_hc_k1_k2<1,BF16>` `138.76 ms` (5,48 %) + `<1,Q8_0>` `94.94 ms` (3,75 %) = **`506.24 ms` (19,98 %)**; `qwen4_hc_k1_k2` startet mit `37` Workgroups à `1024` Threads auf `32` CUs (Tail-Wave), `qwen4_hc_up_pre_q8_0` mit `64` WGs à `1024` Threads (`vgpr=88`, 1 WG/CU).
+- **`rocprofv3` Prefill (`pp4096`, 2 Pässe = `4273.84 ms`):** `dsv4_hc_pre_f32<true>` `276.14 ms` (6,46 %) + `rms_norm_mul_inject_f32` `259.68 ms` (6,08 %) + `gated_delta_net_cuda` `248.49 ms` (5,81 %).
+
+| Versuch | Hypothese | Geänderte Datei | Build | Korrektheitstest | Prefill (t/s) | Decode (t/s) | Fazit |
+|---|---|---|---|---|---:|---:|---|
+| R2-Base | Baseline Runde 2 (`27fd43d`) | — | OK | Baseline | `1877.88` (Server) / `1990.62` (`pp4096`) | `78.71` (MTP long) / `91.23` (short) / `45.94` (`tg128@d4096`) | Baseline (`qwen4_hc` `506.24 ms`, `gdn` `248.49 ms`) |
+| R2-H1a | `qwen4_hc_k1_k2` mit 512-Thread-WGs (`__launch_bounds__(512, 2)`, `#if defined(__gfx1200__) \|\| defined(__gfx1201__)`) | `ggml/src/ggml-cuda/qwen4-hc.cu` | OK | `DSV4_HC_.*\|QWEN4_HC_.*` 89/89 OK, Server-Text kohärent | `1877.72` (Server) | `84.46` (MTP long, **+7,3 %**) / `91.47` (short) / `45.94` (`tg128@d4096`) / `45.04` (`tg128` unter `rocprofv3`) | **Keep** (`k1_k2` `233,70 -> 219,68 ms` [**-6,0 %**]; `<Q8_0>` `94,94 -> 77,80 ms` [**-18,1 %**]) |

@@ -208,6 +208,62 @@ static __device__ __forceinline__ void qwen4_hc_combine_norm_body(const qwen4_hc
     const float w = (1.0f / (1.0f + expf(-v))) * s2 + b2;
 
     const size_t row = ((size_t) t*hc + c)*n_embd;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int e0 = 4*threadIdx.x;
+    const int e1 = 4*(threadIdx.x + (int) blockDim.x);
+    const bool a0 = e0 < n_embd;
+    const bool a1 = e1 < n_embd;
+
+    float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 r1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (a0) {
+        const float4 bv = block ? qwen4_hc_ld4(block + (size_t) t*n_embd + e0) : qwen4_hc_block_value(red, t, e0, n_embd);
+        const float4 ri = qwen4_hc_ld4(residual + row + e0);
+        r0 = make_float4(ri.x + bv.x * w, ri.y + bv.y * w, ri.z + bv.z * w, ri.w + bv.w * w);
+    }
+    if (a1) {
+        const float4 bv = block ? qwen4_hc_ld4(block + (size_t) t*n_embd + e1) : qwen4_hc_block_value(red, t, e1, n_embd);
+        const float4 ri = qwen4_hc_ld4(residual + row + e1);
+        r1 = make_float4(ri.x + bv.x * w, ri.y + bv.y * w, ri.z + bv.z * w, ri.w + bv.w * w);
+    }
+    float ss = (r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w)
+             + (r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w);
+
+    __shared__ float partial[QWEN4_HC_K1_THREADS / 32];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) {
+        partial[warp] = ss;
+    }
+    __syncthreads(); // every input of the stream has been read
+    float sum = lane < (int) (blockDim.x / WARP_SIZE) ? partial[lane] : 0.0f;
+    sum = warp_reduce_sum(sum);
+    const float scale = rsqrtf(sum / n_embd + eps);
+
+    if (a0) {
+        const float4 g = qwen4_hc_ld4(gamma + (size_t) c*n_embd + e0);
+        const float4 xv = make_float4(r0.x * scale * g.x, r0.y * scale * g.y, r0.z * scale * g.z, r0.w * scale * g.w);
+        *(float4 *) (res_out + row + e0) = r0;
+        *(float4 *) (xn + row + e0) = xv;
+        if (xh) {
+            half2 * h = (half2 *) (xh + row + e0);
+            h[0] = __floats2half2_rn(xv.x, xv.y);
+            h[1] = __floats2half2_rn(xv.z, xv.w);
+        }
+    }
+    if (a1) {
+        const float4 g = qwen4_hc_ld4(gamma + (size_t) c*n_embd + e1);
+        const float4 xv = make_float4(r1.x * scale * g.x, r1.y * scale * g.y, r1.z * scale * g.z, r1.w * scale * g.w);
+        *(float4 *) (res_out + row + e1) = r1;
+        *(float4 *) (xn + row + e1) = xv;
+        if (xh) {
+            half2 * h = (half2 *) (xh + row + e1);
+            h[0] = __floats2half2_rn(xv.x, xv.y);
+            h[1] = __floats2half2_rn(xv.z, xv.w);
+        }
+    }
+#else
     const int e = 4*threadIdx.x;
     const bool active = e < n_embd;
 
@@ -243,6 +299,7 @@ static __device__ __forceinline__ void qwen4_hc_combine_norm_body(const qwen4_hc
             h[1] = __floats2half2_rn(xv.z, xv.w);
         }
     }
+#endif
 }
 
 // launched with QWEN4_HC_K1_THREADS threads: the bound keeps NVIDIA's compiler at 64 registers (96 without it, a
@@ -471,9 +528,14 @@ static constexpr int QWEN4_HC_K12_ROWS = QWEN4_HC_K1_THREADS / (QWEN4_HC_K2_WARP
 
 static __device__ __attribute__((aligned(256))) unsigned g_qwen4_hc_k12[128];   // K1 done [0], finished [64]
 
-template <int T, ggml_type WT>
-__launch_bounds__(QWEN4_HC_K1_THREADS, 1)
+template <int T, ggml_type WT, int THREADS = QWEN4_HC_K1_THREADS>
+#if defined(__gfx1200__) || defined(__gfx1201__)
+__launch_bounds__(THREADS, THREADS <= 512 ? 2 : 1)
+#else
+__launch_bounds__(THREADS, 1)
+#endif
 static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_k2_args a2) {
+    constexpr int k12_rows = THREADS / (QWEN4_HC_K2_WARPS*WARP_SIZE);
     const int n_k1 = a1.hc * T;
     if ((int) blockIdx.x < n_k1) {
         qwen4_hc_combine_norm_body(a1, blockIdx.x % a1.hc, blockIdx.x / a1.hc);
@@ -490,9 +552,9 @@ static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_
         }
         __syncthreads();
         ggml_cuda_fence_acquire_device();
-        __shared__ float partial[QWEN4_HC_K12_ROWS][QWEN4_HC_K2_WARPS][T];
+        __shared__ float partial[k12_rows][QWEN4_HC_K2_WARPS][T];
         const int g   = threadIdx.x / (QWEN4_HC_K2_WARPS*WARP_SIZE);
-        const int row = ((int) blockIdx.x - n_k1) * QWEN4_HC_K12_ROWS + g;
+        const int row = ((int) blockIdx.x - n_k1) * k12_rows + g;
         qwen4_hc_down_inject_body<T, WT>(a2, row, threadIdx.x % (QWEN4_HC_K2_WARPS*WARP_SIZE), partial[g], row < a2.n_a + a2.n_b);
     }
     if (threadIdx.x == 0 && atomicAdd(&g_qwen4_hc_k12[64], 1u) == gridDim.x - 1) {
@@ -503,12 +565,19 @@ static __global__ void qwen4_hc_k1_k2(const qwen4_hc_k1_args a1, const qwen4_hc_
 }
 
 template <int T, ggml_type WT>
-static void qwen4_hc_k1_k2_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run, cudaStream_t stream) {
+static void qwen4_hc_k1_k2_launch(const qwen4_hc_k1_args & a1, const qwen4_hc_k2_args & a2, int T_run, bool rdna4, cudaStream_t stream) {
     if constexpr (T > 1) {
         if (T_run < T) {
-            qwen4_hc_k1_k2_launch<T - 1, WT>(a1, a2, T_run, stream);
+            qwen4_hc_k1_k2_launch<T - 1, WT>(a1, a2, T_run, rdna4, stream);
             return;
         }
+    }
+    if (rdna4 && a1.n_embd <= 2 * 512 * QWEN4_HC_K1_PER_THREAD) {
+        constexpr int k12_threads = 512;
+        constexpr int k12_rows = k12_threads / (QWEN4_HC_K2_WARPS*WARP_SIZE);
+        const int k2_blocks = (a2.n_a + a2.n_b + k12_rows - 1) / k12_rows;
+        qwen4_hc_k1_k2<T, WT, k12_threads><<<a1.hc*T + k2_blocks, k12_threads, 0, stream>>>(a1, a2);
+        return;
     }
     const int k2_blocks = (a2.n_a + a2.n_b + QWEN4_HC_K12_ROWS - 1) / QWEN4_HC_K12_ROWS;
     qwen4_hc_k1_k2<T, WT><<<a1.hc*T + k2_blocks, QWEN4_HC_K1_THREADS, 0, stream>>>(a1, a2);
@@ -952,10 +1021,11 @@ static int qwen4_hc_fuse_k1(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
         const qwen4_hc_k2_args a2 = { mm_a->src[0]->data, mm_b->src[0]->data,
             xh.get(), (float *) mm_a->data, (float *) silu->data, (int) x->ne[0], (int) mm_a->src[0]->ne[1],
             (int) mm_b->src[0]->ne[1], ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1) };
+        const bool rdna4 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
         if (mm_a->src[0]->type == GGML_TYPE_BF16) {
-            qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(a1, a2, T, stream);
+            qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_BF16>(a1, a2, T, rdna4, stream);
         } else {
-            qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_Q8_0>(a1, a2, T, stream);
+            qwen4_hc_k1_k2_launch<QWEN4_HC_MAX_TOKENS, GGML_TYPE_Q8_0>(a1, a2, T, rdna4, stream);
         }
         CUDA_CHECK(cudaGetLastError());
         return (j - i) + span2.n_all - 1;
